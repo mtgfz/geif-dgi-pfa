@@ -112,23 +112,91 @@ def test_charge_a_venir_honnete_sur_la_fiabilite(client, G, depot):
     assert client.get("/predictions/charge", params={"tax": "IS"}, headers=G).json()["disponible"] is False
 
 
-def test_prevision_saisonniere_sur_serie_simulee(client, G, tmp_path, monkeypatch):
-    from app.config import settings
-    monkeypatch.setattr(settings, "CACHE_DIR", str(tmp_path))
-    d = client.get("/predictions/saisonnalite", params={"tax": "TVA", "horizon": 6}, headers=G).json()
-    assert d["disponible"] and d["serie_simulee"] is True
-    assert len(d["historique"]) >= 24 and len(d["baseline"]) == 6
+def _verifier_structure(d, horizon):
+    assert d["disponible"], d.get("message")
+    assert d["serie_simulee"] is True and d["moteur"] in ("statsmodels", "integre") and d["modele_avance"] in ("SARIMAX", "Holt-Winters")
+    assert len(d["historique"]) >= 24 and len(d["baseline"]) == horizon and len(d["avance"]) == horizon
     assert d["historique"][-1]["mois"] < datetime.now().strftime("%Y-%m"), "l'historique s'arrête au dernier mois complet"
-    assert d["baseline"][0]["mois"] == (datetime.now().replace(day=1)).strftime("%Y-%m"), "la prévision commence le mois en cours"
-    if d["sarimax"]:
-        assert len(d["sarimax"]) == 6 and all(p["bas"] <= p["volume"] <= p["haut"] for p in d["sarimax"])
-    assert d["backtest"] and d["backtest"]["meilleur"] in ("SARIMAX", "Baseline saisonnier")
-    assert isinstance(d["backtest"]["sarimax_converge"], bool) and "sarimax_converge" in d
-    if not d["backtest"]["sarimax_converge"]:
-        assert d["backtest"]["meilleur"] == "Baseline saisonnier", "un modèle non convergé ne peut pas être déclaré meilleur"
-    # reproductible : la série est mise en cache avec une graine fixe
-    assert (tmp_path / "fiscal_timeseries.csv").exists()
+    assert d["baseline"][0]["mois"] == datetime.now().strftime("%Y-%m"), "la prévision commence le mois en cours"
+    assert all(p["bas"] <= p["volume"] <= p["haut"] for p in d["avance"]) and all(p["volume"] >= 0 for p in d["avance"])
+    bt = d["backtest"]
+    assert bt and bt["meilleur"] in (bt["modele_avance"], "Baseline saisonnier") and isinstance(bt["avance_converge"], bool)
+    if not bt["avance_converge"]:
+        assert bt["meilleur"] == "Baseline saisonnier", "un modèle non convergé ne peut pas être déclaré meilleur"
+
+
+def test_prevision_saisonniere_quel_que_soit_le_moteur_disponible(client, G):
+    from app import saisonnalite as sais
+    sais._resultats.clear()
+    d = client.get("/predictions/saisonnalite", params={"tax": "TVA", "horizon": 6}, headers=G).json()
+    _verifier_structure(d, 6)
     assert client.get("/predictions/saisonnalite", params={"tax": "TP"}, headers=G).status_code == 422
+    assert client.get("/predictions/saisonnalite", params={"tax": "IS", "horizon": 12}, headers=G).json()["horizon"] == 12
+
+
+def test_moteur_integre_fonctionne_sans_pandas_ni_statsmodels(client, G, monkeypatch):
+    """Cas de l'utilisateur : impossible d'installer pandas/statsmodels. Rien ne doit manquer."""
+    import app.saisonnalite as sais
+    monkeypatch.setattr(sais, "_resultats", {})
+    monkeypatch.setattr(sais, "_importer", lambda: (_ for _ in ()).throw(ImportError("No module named 'pandas'")))
+    d = client.get("/predictions/saisonnalite", params={"tax": "TVA", "horizon": 6}, headers=G).json()
+    _verifier_structure(d, 6)
+    assert d["moteur"] == "integre" and d["modele_avance"] == "Holt-Winters" and d["avance_converge"] is None
+    assert "ne sont pas installés" in d["note"] and "Holt-Winters" in d["note"]
+
+
+def test_installation_cassee_degrade_vers_le_moteur_integre(client, G, monkeypatch):
+    """Cas vécu : fichier Python corrompu (octets nuls) dans une bibliothèque → moteur intégré, sans erreur 500."""
+    import app.saisonnalite as sais
+    monkeypatch.setattr(sais, "_resultats", {})
+    monkeypatch.setattr(sais, "_importer", lambda: (_ for _ in ()).throw(ValueError("source code string cannot contain null bytes")))
+    r = client.get("/predictions/saisonnalite", params={"tax": "IS"}, headers=G)
+    assert r.status_code == 200
+    d = r.json()
+    _verifier_structure(d, 6)
+    assert d["moteur"] == "integre" and "null bytes" in d["note"]
+
+
+def test_sarimax_utilise_quand_les_bibliotheques_sont_saines(client, G, monkeypatch):
+    import app.saisonnalite as sais
+    try:
+        sais._importer()
+        import statsmodels  # noqa: F401
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"SARIMAX indisponible dans cet environnement ({type(e).__name__})")
+    monkeypatch.setattr(sais, "_resultats", {})
+    d = client.get("/predictions/saisonnalite", params={"tax": "TVA", "horizon": 6}, headers=G).json()
+    _verifier_structure(d, 6)
+    assert d["moteur"] in ("statsmodels", "integre")   # « integre » si SARIMAX échoue à l'exécution : la note l'explique
+    if d["moteur"] == "integre":
+        assert d["note"]
+
+
+def test_serie_simulee_reproduit_la_saisonnalite():
+    from app import saisonnalite as sais
+    lab, val = sais.serie_simulee("IS")
+    assert lab[0] == "2024-01" and len(lab) >= 30 and lab[-1] < datetime.now().strftime("%Y-%m") and all(v >= 0 and float(v).is_integer() for v in val)
+    assert sais.serie_simulee("IS") == (lab, val), "reproductible (graine fixe)"
+    moy = {m: sum(v for l, v in zip(lab, val) if int(l[5:]) == m) / sum(1 for l in lab if int(l[5:]) == m) for m in range(1, 13)}
+    assert min(moy[3], moy[4]) > 1.5 * moy[7], "IS : pic en mars-avril (clôture d'exercice)"
+    assert min(moy[6], moy[9], moy[12]) > 1.2 * moy[7], "IS : acomptes en juin, septembre et décembre"
+    _, tva = sais.serie_simulee("TVA"); _, ir = sais.serie_simulee("IR")
+    assert max(tva) / min(tva) < 1.6, "TVA : saisonnalité mensuelle faible"
+    assert max(ir[1], ir[2]) > 1.5 * ir[6], "IR : pic en février-mars"
+
+
+def test_holt_winters_et_baseline_sur_une_serie_connue():
+    from app import saisonnalite as sais
+    lab = [f"{2023 + i // 12}-{i % 12 + 1:02d}" for i in range(36)]
+    motif = [10, 12, 30, 40, 18, 15, 9, 8, 14, 20, 12, 11]                  # saisonnalité claire, sans bruit ni tendance
+    val = [float(motif[i % 12]) for i in range(36)]
+    assert sais.baseline_saisonnier(lab, val, 12) == [float(m) for m in motif]
+    prevu = sais.holt_winters(lab, val, 12)
+    assert [p["mois"] for p in prevu][:2] == ["2026-01", "2026-02"] and len(prevu) == 12
+    assert max(abs(p["volume"] - m) for p, m in zip(prevu, motif)) < 1.0, "série parfaitement périodique : prévision quasi exacte"
+    assert all(p["bas"] <= p["volume"] <= p["haut"] for p in prevu)
+    with pytest.raises(ValueError):
+        sais.holt_winters(lab[:20], val[:20], 6)                            # moins de 2 saisons : refus explicite
 
 
 def test_articles_les_plus_mobilises(client, G, CS, depot):

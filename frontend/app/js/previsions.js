@@ -65,7 +65,8 @@ function sectionSaisonnalite() {
   const horizon = select([[3, "3 mois"], [6, "6 mois"], [12, "12 mois"]], 6);
   const bandeau = h("div", { class: "alert warn", style: "margin:14px 0" }, icon("alert"), h("div", {},
     h("strong", {}, "Série simulée. "), "Le projet ne dispose pas de l'historique réel de la DGI : ces volumes sont générés avec une saisonnalité simulée (graine fixe) pour démontrer la méthode. Ils ne reflètent pas l'activité réelle."));
-  const g = carteGraphique({ titre: "Volumes mensuels attendus", sous: "Historique simulé, baseline saisonnier et SARIMAX (intervalle de confiance à 95 %)", hauteur: 340, large: true });
+  const g = carteGraphique({ titre: "Volumes mensuels attendus", sous: "Historique simulé, baseline saisonnier et modèle avancé (intervalle de confiance à 95 %)", hauteur: 340, large: true });
+  const moteur = h("div");
   const resultats = h("div");
 
   async function charger() {
@@ -74,11 +75,12 @@ function sectionSaisonnalite() {
       const d = await api.get("/predictions/saisonnalite", { tax: impot.value, horizon: horizon.value });
       if (!d.disponible) { resultats.replaceChildren(h("div", { class: "alert error" }, icon("alert"), d.message)); return; }
       g.carte.querySelector(".chart-box").replaceChildren(g.canvas);
+      moteur.replaceChildren(d.note ? h("div", { class: "alert info", style: "margin-bottom:14px" }, icon("alert"), d.note) : null);
       const recent = d.historique.slice(-24), n = recent.length;
       const futur = d.baseline.map((b) => b.mois);
       const libelles = [...recent.map((x) => x.mois), ...futur];
       const nulsHist = Array(n - 1).fill(null);
-      const sar = d.sarimax;
+      const sar = d.avance, nomAvance = d.modele_avance;
       tracer(g.canvas, {
         type: "line",
         data: { labels: libelles, datasets: [
@@ -87,7 +89,7 @@ function sectionSaisonnalite() {
           ...(sar ? [
             { label: "IC bas", data: [...Array(n).fill(null), ...sar.map((x) => x.bas)], borderWidth: 0, pointRadius: 0, fill: false },
             { label: "Intervalle de confiance 95 %", data: [...Array(n).fill(null), ...sar.map((x) => x.haut)], borderWidth: 0, pointRadius: 0, backgroundColor: "rgba(109,63,192,.15)", fill: "-1" },
-            { label: "SARIMAX", data: [...nulsHist, recent[n - 1].volume, ...sar.map((x) => x.volume)], borderColor: COULEURS.violet, backgroundColor: COULEURS.violet, pointRadius: 3, tension: 0.25 },
+            { label: nomAvance, data: [...nulsHist, recent[n - 1].volume, ...sar.map((x) => x.volume)], borderColor: COULEURS.violet, backgroundColor: COULEURS.violet, pointRadius: 3, tension: 0.25 },
           ] : []),
         ] },
         options: { interaction: { mode: "index", intersect: false },
@@ -102,24 +104,23 @@ function sectionSaisonnalite() {
         h("div", { class: "split-2" },
           h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", {}, "Valeurs prévues")),
             h("div", { class: "table-wrap" }, h("table", { class: "table compact", style: "min-width:420px" },
-              h("thead", {}, h("tr", {}, [["Mois"], ["Baseline", 1], ["SARIMAX", 1], ["Intervalle 95 %", 1]].map(([t, num]) => h("th", { class: num ? "num" : "" }, t)))), h("tbody", {}, lignes)))),
+              h("thead", {}, h("tr", {}, [["Mois"], ["Baseline", 1], [nomAvance, 1], ["Intervalle 95 %", 1]].map(([t, num]) => h("th", { class: num ? "num" : "" }, t)))), h("tbody", {}, lignes)))),
           h("section", { class: "card card-pad" }, h("h2", { style: "font-size:16px;margin-bottom:6px" }, "Fiabilité du modèle"),
             bt ? h("div", {}, h("p", { class: "muted", style: "margin-bottom:12px;font-size:13px" }, `Test sur les ${bt.mois} derniers mois connus : erreur moyenne absolue (MAE), en réclamations par mois. Plus c'est bas, mieux c'est.`),
               h("div", { class: "facts" }, h("div", { class: "fact" }, h("span", {}, "Baseline saisonnier"), h("strong", {}, nombre(bt.mae_baseline))),
-                h("div", { class: "fact" }, h("span", {}, "SARIMAX"), h("strong", {}, nombre(bt.mae_sarimax)))),
-              bt.sarimax_converge === false ? h("div", { class: "alert warn", style: "margin-top:12px" }, icon("alert"), "SARIMAX n'a pas convergé sur ce test : son erreur n'est pas représentative de sa précision.") : null,
+                h("div", { class: "fact" }, h("span", {}, nomAvance), h("strong", {}, nombre(bt.mae_avance)))),
+              bt.avance_converge === false ? h("div", { class: "alert warn", style: "margin-top:12px" }, icon("alert"), `${nomAvance} n'a pas convergé sur ce test : son erreur n'est pas représentative de sa précision.`) : null,
               h("p", { style: "margin-top:14px" }, "Meilleur modèle sur ce test : ", h("span", { class: "badge tone-green" }, bt.meilleur)))
               : h("p", { class: "muted" }, "Test indisponible."),
-            sar ? (d.sarimax_converge === false ? h("div", { class: "alert warn", style: "margin-top:14px" }, icon("alert"), "Sur la série complète, SARIMAX signale une convergence incomplète : prudence sur ses valeurs.") : null)
-                : h("div", { class: "alert warn", style: "margin-top:14px" }, icon("alert"), "SARIMAX n'a pas pu être calculé : seule la baseline saisonnière est affichée."))));
+            d.avance_converge === false ? h("div", { class: "alert warn", style: "margin-top:14px" }, icon("alert"), `Sur la série complète, ${nomAvance} signale une convergence incomplète : prudence sur ses valeurs.`) : null)));
     } catch (e) { resultats.replaceChildren(h("div", { class: "alert error" }, icon("alert"), e.message)); }
   }
   impot.addEventListener("change", charger); horizon.addEventListener("change", charger);
   charger();
   return h("section", { class: "section-gap" }, h("div", { class: "card-head", style: "background:none;border:0;padding:0 0 4px" },
-    h("div", {}, h("h2", { style: "font-size:19px" }, "Saisonnalité attendue"), h("p", { class: "muted" }, "Modèle de séries temporelles : baseline saisonnier et SARIMAX.")),
+    h("div", {}, h("h2", { style: "font-size:19px" }, "Saisonnalité attendue"), h("p", { class: "muted" }, "Baseline saisonnier et modèle avancé (SARIMAX si disponible, sinon Holt-Winters intégré).")),
     h("div", { class: "controls" }, champ("Impôt", impot), champ("Horizon", horizon))), bandeau,
-    h("div", { class: "chart-grid", style: "margin-bottom:16px" }, g.carte), resultats);
+    moteur, h("div", { class: "chart-grid", style: "margin-bottom:16px" }, g.carte), resultats);
 }
 
 // Appel en toute fin de fichier : toutes les constantes ci-dessus doivent exister avant init()
